@@ -13,8 +13,13 @@ local function general_lerp(a: any, b: any, t: number): any
 	return a + (b - a) * t
 end
 
+local function method_lerp(a: any, b: any, t: number): any
+	return a:Lerp(b, t)
+end
+
 local lerp_functions: { [string]: (a: any, b: any, t: number) -> any } = {
 	number = math.lerp,
+	vector = vector_lerp,
 	Vector3 = vector_lerp,
 	Vector2 = general_lerp,
 	Color3 = function(a: Color3, b: Color3, t)
@@ -25,20 +30,23 @@ local lerp_functions: { [string]: (a: any, b: any, t: number) -> any } = {
 
 		return Color3.new(result_vector.x, result_vector.y, result_vector.z)
 	end,
-	-- CFrame = CFrame.identity.Lerp,
+	CFrame = method_lerp,
 	Rect = function(a: Rect, b: Rect, t: number)
 		return Rect.new(general_lerp(a.Min, b.Min, t), general_lerp(a.Max, b.Max, t))
 	end,
 	UDim = function(a: UDim, b: UDim, t: number)
 		return UDim.new(math.lerp(a.Scale, b.Scale, t), math.lerp(a.Offset, b.Offset, t))
 	end,
-	-- UDim2 = UDim2.new().Lerp,
+	UDim2 = method_lerp,
 }
 
 local lerp = {}
 
 function lerp.create<T>(goal: types.UsedAs<T>, takes: types.UsedAs<number>)
-	local output: graph.SourceNode<T> = graph.create_source_node(read(goal))
+	local initial_value = read(goal)
+	assert(lerp_functions[typeof(initial_value)], `cannot lerp a {typeof(initial_value)}`)
+
+	local output: graph.SourceNode<T> = graph.create_source_node(initial_value)
 
 	local function effect()
 		active_animations[output] = {
@@ -65,7 +73,8 @@ function lerp.step(delta_time: number)
 		data.time_passed += delta_time
 		local kind = typeof(output.cached_value)
 		local fn = lerp_functions[kind]
-		local t = math.clamp(data.time_passed / read(data.takes), 0, 1)
+		local takes = read(data.takes)
+		local t = if takes > 0 then math.min(data.time_passed / takes, 1) else 1
 
 		if t == 1 then
 			active_animations[output] = nil

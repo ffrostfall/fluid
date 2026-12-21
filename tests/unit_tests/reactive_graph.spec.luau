@@ -286,6 +286,103 @@ local function tests()
 				CHECK(cleaned[2] == 1)
 			end
 
+			do
+				CASE("dependency kept when a dirty derive turns out unchanged")
+				local parity_source = fluid.source(0)
+				local suffix = fluid.source("a")
+
+				local parity = fluid.derive(function()
+					return parity_source() % 2
+				end)
+
+				local label = fluid.derive(function()
+					return `{parity()}{suffix()}`
+				end)
+
+				label()
+				-- parity and label are now dirty, but neither value changes
+				parity_source(2)
+
+				local last_label
+				fluid.effect(function()
+					last_label = label()
+				end)
+
+				CHECK(last_label == "0a")
+				suffix("b")
+				CHECK(last_label == "0b")
+			end
+
+			do
+				CASE("does not rerun when only an unchanged derive was invalidated")
+				local a = fluid.source(0)
+				local b = fluid.source(0)
+				local runs = 0
+
+				local b_parity = fluid.derive(function()
+					return b() % 2
+				end)
+
+				local constant = fluid.derive(function()
+					runs += 1
+					a()
+					b_parity()
+					return 0
+				end)
+
+				fluid.effect(function()
+					constant()
+				end)
+
+				CHECK(runs == 1)
+				a(1)
+				CHECK(runs == 2)
+				b(2)
+				CHECK(runs == 2)
+			end
+
+			do
+				CASE("a failing dependency does not block later updates")
+				local src = fluid.source(0)
+				local seen = -1
+
+				local fragile = fluid.derive(function()
+					if src() == 1 then
+						error("boom")
+					end
+					return src()
+				end)
+
+				local doubled = fluid.derive(function()
+					return fragile() * 2
+				end)
+
+				hooks.logging.on_warn(function() end)
+
+				fluid.effect(function()
+					seen = doubled()
+				end)
+
+				src(1)
+				src(2)
+				hooks.logging.on_warn(nil)
+
+				CHECK(seen == 4)
+			end
+
+			do
+				CASE("repeated reads add a single dependency")
+				local node = graph.create_source_node(0)
+
+				fluid.effect(function()
+					for _ = 1, 10 do
+						graph.push_dependency(node)
+					end
+				end)
+
+				CHECK(#node.dependents == 1)
+			end
+
 			-- do
 			-- 	CASE("garbage collection")
 			-- 	-- check that `b` does not allow gc of `a`
@@ -361,6 +458,86 @@ local function tests()
 				num(1)
 
 				CHECK(count == 2)
+			end
+
+			do
+				CASE("untrack restores tracking after an error")
+				local trigger = fluid.source(0)
+				local runs = 0
+
+				fluid.effect(function()
+					runs += 1
+					trigger()
+					pcall(function()
+						fluid.untrack(function()
+							error("oops")
+							return nil
+						end)
+					end)
+				end)
+
+				trigger(1)
+				CHECK(runs == 2)
+				trigger(2)
+				CHECK(runs == 3)
+			end
+
+			do
+				CASE("one failing deferred node does not block the others")
+				local src = fluid.source(0)
+				local ran = 0
+
+				hooks.logging.on_warn(function() end)
+
+				fluid.deferred(function()
+					if src() == 1 then
+						error("boom")
+					end
+				end)
+
+				fluid.deferred(function()
+					src()
+					ran += 1
+				end)
+
+				src(1)
+				pcall(graph.flush_deferred_nodes)
+				hooks.logging.on_warn(nil)
+
+				CHECK(ran == 2)
+			end
+
+			do
+				CASE("destroyed deferred nodes are not evaluated")
+				local src = fluid.source(0)
+				local runs = 0
+
+				local destroy = fluid.root(function()
+					fluid.deferred(function()
+						src()
+						runs += 1
+					end)
+				end)
+
+				src(1)
+				destroy()
+				graph.flush_deferred_nodes()
+
+				CHECK(runs == 1)
+				src(2)
+				graph.flush_deferred_nodes()
+				CHECK(runs == 1)
+			end
+
+			do
+				CASE("root returns every value, including nils")
+				local _, first, second, third = fluid.root(function()
+					return nil, nil, 3
+				end)
+
+				CHECK(first == nil)
+				CHECK(second == nil)
+				CHECK(third == 3)
 			end
 		end)
 	)
@@ -746,6 +923,23 @@ local function tests()
 				step_scheduler()
 				CHECK(#data() == 1)
 				CHECK(updates == 2)
+			end
+
+			do
+				CASE("false values are kept")
+				local items = source({ false })
+				local created = 0
+
+				local output = for_keys(items, function()
+					created += 1
+					return created
+				end)
+
+				output()
+				items({ false, true })
+				output()
+
+				CHECK(created == 2)
 			end
 		end)
 	)

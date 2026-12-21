@@ -6,28 +6,25 @@ local types = require("./types")
 
 local dev_mode = true
 local deferred_thread: thread? = nil
-local pending_eval: { ReactiveNode<unknown> } = {}
-local processing_node: { [thread]: Node<unknown> } = {}
-local deferred_nodes: { Node<unknown> } = {}
+local processing_node: { [thread]: Node<unknown> } = setmetatable({}, { __mode = "k" }) :: any
+local deferred_nodes: { ReactiveNode<unknown> } = {}
+local pending_pool: { { ReactiveNode<unknown> } } = {}
 local version = 0
 
 export type SourceNode<T> = {
-	last_evaluation: number,
+	last_changed: number,
 	state: "clean",
 	effect: false,
 
 	cached_value: T,
 
-	--- Other nodes that depend on the result of this node.
 	dependents: { ReactiveNode<T> },
 }
 
 export type StableNode<T> = {
-	last_evaluation: number,
 	parent: Node<T> | false,
 	children: { Node<T> },
 
-	--- Describes the effect to run to compute the result of this node.
 	effect: false,
 
 	state: "clean",
@@ -38,6 +35,7 @@ export type StableNode<T> = {
 }
 
 export type ReactiveNode<T> = {
+	last_changed: number,
 	last_evaluation: number,
 	parent: Node<T> | false,
 	children: { Node<T> },
@@ -46,7 +44,7 @@ export type ReactiveNode<T> = {
 	effect: types.Effect<T> | false,
 	-- async is similar to eager, but unlike eager does not actually update the
 	-- value. this is necessary to support a proper async reactive primitive
-	evaluation: "eager" | "deferred" | "lazy" | "dead" | "async",
+	evaluation: "eager" | "deferred" | "lazy" | "async",
 
 	-- clean: the cached_value result can be used immediately
 	-- dirty: you need to recompute the node
@@ -73,18 +71,18 @@ end
 
 local function flush_cleanups<T>(node: Node<T>)
 	for _, fn in node.cleanups do
-		fn()
+		local ok, err = pcall(fn)
+
+		if not ok then
+			logging.warn(logging.errors.cleanup_errored(tostring(err)))
+		end
 	end
 
 	table.clear(node.cleanups)
 end
 
-local function remove_dependencies<T>(node: Node<T>)
-	if not node.effect then
-		return
-	end
-
-	for idx, dependency in node.depending_on do
+local function remove_dependencies<T>(node: ReactiveNode<T>)
+	for _, dependency in node.depending_on do
 		find_and_swap_pop(dependency.dependents, node)
 	end
 	table.clear(node.depending_on)
@@ -129,15 +127,25 @@ local function push_dependency_to_active_scope<T>(node: SourceNode<T> | Reactive
 		return
 	end
 
+	local dependents = node.dependents
+	if dependents[#dependents] == scope then
+		return
+	end
+
 	assert(scope ~= node, `node tried to add itself as dependency`)
 
-	table.insert(node.dependents, scope)
+	table.insert(dependents, scope)
 	table.insert(scope.depending_on, node)
 end
 
 local function node_destroy<T>(node: Node<T>)
 	flush_cleanups(node)
-	remove_dependencies(node)
+
+	local reactive = node :: ReactiveNode<T>
+	if reactive.depending_on then
+		remove_dependencies(reactive)
+		reactive.state = "dead"
+	end
 
 	if node.parent then
 		find_and_swap_pop(node.parent.children, node)
@@ -148,14 +156,12 @@ local function node_destroy<T>(node: Node<T>)
 	while node.children[1] do
 		node_destroy(node.children[1])
 	end
-	table.clear(node.children)
 end
 
 local function node_destroy_owned<T>(node: Node<T>)
 	while node.children[1] do
 		node_destroy(node.children[1])
 	end
-	table.clear(node.children)
 end
 
 local function effect_yield(thread: thread)
@@ -187,74 +193,60 @@ end
 local graph = {}
 
 local function graph_run_as<T..., U...>(node: Node<any>?, fn: (U...) -> T..., ...: U...): (boolean, T...)
-	local previous_processing = get_scope()
-	set_scope(node)
-
-	local is_async_node = (node and node.effect and node.evaluation == "async")
-
-	local yielding_errors = dev_mode and not is_async_node
-
-	local ok, a, b
-	if yielding_errors then
-		-- ok, call = reactive_fn_calls.call(fn, effect_err, ...)
-		ok, a, b = reactive_fn_calls.no_yield_call(run_as_unsafe, effect_err, effect_yield, node, fn, ...)
-	else
-		ok, a, b = xpcall(fn, effect_err, ...)
+	if dev_mode and not (node and node.effect and node.evaluation == "async") then
+		return reactive_fn_calls.no_yield_call(run_as_unsafe, effect_err, effect_yield, node, fn, ...)
 	end
 
+	local previous_processing = get_scope()
+	set_scope(node)
+	local ok, a, b = xpcall(fn, effect_err, ...)
 	set_scope(previous_processing)
 
 	return ok, a, b
 end
 
-local function graph_defer_node<T>(node: ReactiveNode<T>)
-	if node.state == "dirty" then
-		return
-	end
-	node.state = "dirty"
+local function flush_from_thread()
+	deferred_thread = nil
+	graph.flush_deferred_nodes()
+end
+
+local function queue_deferred<T>(node: ReactiveNode<T>)
 	table.insert(deferred_nodes, node)
 
 	if deferred_thread == nil then
-		deferred_thread = scheduler.defer(function()
-			assert(graph)
-
-			graph.flush_deferred_nodes()
-			deferred_thread = nil
-		end)
+		deferred_thread = scheduler.defer(flush_from_thread)
 	end
 end
 
-local function graph_update_node<T>(node: ReactiveNode<T>): T
-	local should_reevaluate = #node.depending_on == 0
+local function graph_defer_node<T>(node: ReactiveNode<T>)
+	if node.state == "dirty" or node.state == "dead" then
+		return
+	end
+	node.state = "dirty"
+	queue_deferred(node)
+end
+
+local function graph_update_node<T>(node: ReactiveNode<T>): (boolean, string?)
+	local should_reevaluate = node.depending_on[1] == nil
 	for _, dependency in node.depending_on do
-		-- a dependency was evaluated after this dependency was invalidated
-		if dependency.last_evaluation > node.last_evaluation then
-			should_reevaluate = true
-			break
-		elseif dependency.state == "clean" then
-			continue
-		end
-		-- the dependency is dirty, so we have to reevaluate that dependency
 		if dependency.state == "dirty" then
-			graph_update_node(dependency)
-			if dependency.last_evaluation < node.last_evaluation then
-				continue
+			local ok, err = graph_update_node(dependency :: ReactiveNode<T>)
+
+			if not ok then
+				node.state = "clean"
+				return false, err
 			end
+		end
+
+		if dependency.last_changed > node.last_evaluation then
 			should_reevaluate = true
 			break
-		end
-		-- if the dependency is running on the same thread, we have a recursive dependency, otherwise
-		-- it's fine to just recompute the value and have it invalidate later
-		if dependency.state == coroutine.running() then
-			error(
-				`a recursive dependency has been found, which may result in an infinite loop. this should be unreachable`
-			)
 		end
 	end
 
 	if not should_reevaluate then
 		node.state = "clean"
-		return node.cached_value
+		return true, nil
 	end
 
 	flush_cleanups(node)
@@ -264,114 +256,110 @@ local function graph_update_node<T>(node: ReactiveNode<T>): T
 	node.state = coroutine.running()
 	local previous_result = node.cached_value
 	local success, res = graph_run_as(node, node.effect, previous_result)
-	-- we mark it as clean and bump the evaluation value since we don't
-	-- want to re-run the node even if it errored
-	node.state = "clean"
 
-	if success then
-		push_dependency_to_active_scope(node)
+	if node.state == "dead" then
+		node_destroy(node)
+		return true, nil
+	end
 
-		if node.evaluation ~= "eager" and is_similar(previous_result, res) or node.evaluation == "async" then
-			return node.cached_value
-		end
-
-		node.last_evaluation = bump_version()
+	if
+		success
+		and node.evaluation ~= "async"
+		and (node.evaluation == "eager" or not is_similar(previous_result, res))
+	then
 		node.cached_value = res
-
-		return node.cached_value
-	else
-		-- logging.warn(res.trace)
-		error(res.trace)
-	end
-end
-
-local function is_dirty<T>(node: ReactiveNode<T>)
-	if node.state == "clean" then
-		return false
+		node.last_changed = bump_version()
 	end
 
-	for _, dependency in node.depending_on do
-		-- if a dependent was evaluated after this node was evaluated, it's dirty
-		if dependency.effect and dependency.state == "dirty" then
-			-- make sure the dependency isn't dirty
-			graph_update_node(dependency :: ReactiveNode<T>)
-		end
+	node.state = "clean"
+	node.last_evaluation = version
 
-		if dependency.last_evaluation > node.last_evaluation then
-			return true
-		end
+	if not success then
+		return false, (res :: any).trace
 	end
 
-	return #node.depending_on == 0
+	return true, nil
 end
 
 local function graph_evaluate_node<T>(node: SourceNode<T> | ReactiveNode<T>): T
-	if node.effect == false or node.state == "clean" then
-		push_dependency_to_active_scope(node)
+	local state = node.state
 
-		return node.cached_value
-	elseif coroutine.running() == node.state then
+	if state == coroutine.running() then
 		error(exception.new({
 			kind = "fluid",
 			trace = debug.traceback(logging.errors.graph_recursive_dependency_coeqnost()),
 		}))
-	elseif type(node.state) == "thread" then
-		--todo: should this be allowed?
-		return node.cached_value
-	elseif node.state == "dead" then
-		return node.cached_value
-	elseif is_dirty(node) then
-		return graph_update_node(node)
-	else
-		node.state = "clean"
+	elseif state == "dead" then
 		return node.cached_value
 	end
+
+	push_dependency_to_active_scope(node)
+
+	if state == "dirty" then
+		local ok, err = graph_update_node(node :: ReactiveNode<T>)
+
+		if not ok then
+			error(err, 0)
+		end
+	end
+
+	return node.cached_value
 end
 
-local function graph_invalidate_loop<T>(node: SourceNode<T> | ReactiveNode<T>)
-	if node.state == "dirty" then
+local function refresh_node<T>(node: ReactiveNode<T>)
+	if node.state ~= "dirty" then
 		return
 	end
 
-	for _, value in node.dependents do
-		graph_invalidate_loop(value)
-		if value.evaluation == "eager" or value.evaluation == "async" then
-			value.state = "dirty"
-			table.insert(pending_eval, value)
-		elseif value.evaluation == "deferred" then
-			graph_defer_node(value)
-		elseif value.evaluation == "lazy" then
-			value.state = "dirty"
+	local ok, err = graph_update_node(node)
+
+	if not ok then
+		logging.warn(err :: string)
+	end
+end
+
+local function graph_invalidate_loop<T>(node: SourceNode<T> | ReactiveNode<T>, pending: { ReactiveNode<unknown> })
+	for _, dependent in node.dependents do
+		-- a dirty node already invalidated its own dependents
+		if dependent.state == "dirty" or dependent.state == "dead" then
+			continue
 		end
+
+		dependent.state = "dirty"
+
+		if dependent.evaluation == "deferred" then
+			queue_deferred(dependent)
+		elseif dependent.evaluation ~= "lazy" then
+			table.insert(pending, dependent)
+		end
+
+		graph_invalidate_loop(dependent, pending)
 	end
 end
 
 local function invalidate<T>(node: ReactiveNode<T> | SourceNode<T>)
-	graph_invalidate_loop(node)
+	local pending = table.remove(pending_pool) or {}
+	graph_invalidate_loop(node, pending)
 
-	for _, node in pending_eval do
-		for _, dependent in node.depending_on do
-			local success, value = graph_run_as(nil, graph_evaluate_node, dependent)
-
-			if not success then
-				logging.warn(value.trace)
-			end
-		end
-
-		local success, value = graph_run_as(nil, graph_evaluate_node, node)
-		if not success then
-			logging.warn(value.trace)
-		end
+	for _, dependent in pending do
+		refresh_node(dependent)
 	end
-	table.clear(pending_eval)
+
+	table.clear(pending)
+	table.insert(pending_pool, pending)
 end
 
 function graph.flush_deferred_nodes()
-	for _, node in deferred_nodes do
-		graph_evaluate_node(node)
+	if deferred_nodes[1] == nil then
+		return
 	end
 
-	table.clear(deferred_nodes)
+	local nodes = deferred_nodes
+	deferred_nodes = {}
+
+	for _, node in nodes do
+		refresh_node(node)
+	end
 end
 
 function graph.create_reactive_node<T>(
@@ -382,7 +370,8 @@ function graph.create_reactive_node<T>(
 ): ReactiveNode<T>
 	local node: ReactiveNode<T> = {
 		parent = parent,
-		last_evaluation = bump_version(),
+		last_changed = version,
+		last_evaluation = version,
 
 		effect = effect,
 		evaluation = evaluation,
@@ -400,7 +389,7 @@ function graph.create_reactive_node<T>(
 	end
 
 	if evaluation == "deferred" then
-		table.insert(deferred_nodes, node)
+		queue_deferred(node)
 	end
 
 	return node
@@ -412,7 +401,6 @@ function graph.create_stable_node<T>(parent: Node<T> | false)
 
 		effect = false,
 		state = "clean",
-		last_evaluation = bump_version(),
 
 		cached_value = nil,
 
@@ -429,7 +417,7 @@ end
 
 function graph.create_source_node<T>(value: T): SourceNode<T>
 	local node: SourceNode<T> = {
-		last_evaluation = bump_version(),
+		last_changed = version,
 		effect = false,
 		cached_value = value,
 		state = "clean",
@@ -443,7 +431,7 @@ function graph.update_node<T>(node: ReactiveNode<T> | SourceNode<T>, value: T)
 	if is_similar(node.cached_value, value) then
 		return
 	end
-	node.last_evaluation = bump_version()
+	node.last_changed = bump_version()
 	node.cached_value = value
 	invalidate(node)
 end

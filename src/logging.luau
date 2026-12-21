@@ -1,6 +1,4 @@
 --!optimize 1
-local dev_mode = true
-
 local function format(text: string): string
 	return (string.format("[fluid]: %*", text))
 end
@@ -45,6 +43,10 @@ end
 
 function logging.errors.cleanup_invalid_scope()
 	return "Cannot use cleanup outside of a reactive/stable scope [cleanup_invalid_scope]"
+end
+
+function logging.errors.cleanup_errored(err: string)
+	return `Cleanup function errored: {err} [cleanup_fn_errored]`
 end
 
 function logging.errors.cleanup_unknown_destructor(value_type: string)

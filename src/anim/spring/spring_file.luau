@@ -79,25 +79,10 @@ local function unpack_type(type_string: AnimatableDataTypeEnum, array: { number 
 	return error("unreachable")
 end
 
-local function subtract(a: { number }, b: { number })
-	local c = table.clone(a)
-	for idx, value in c do
-		c[idx] = value - b[idx]
-	end
-	return c
-end
-
-local function magnitude(a: { number })
-	local d = 0
-	for idx, value in a do
-		d += value ^ 2
-	end
-	return d
-end
-
-local function step_spring<T>(state: SpringState, delta_time: number)
+local function step_spring(state: SpringState, delta_time: number)
 	local pos_pos, pos_vel, vel_pos, vel_vel = coefficients(delta_time, state.damping, state.speed)
 	local low_velocity = true
+	local squared_distance = 0
 
 	-- iterate and solve the spring for each value in our SpringValue
 	for i = 1, state.elements do
@@ -118,13 +103,14 @@ local function step_spring<T>(state: SpringState, delta_time: number)
 
 		state.position[i] = next_position
 		state.velocity[i] = next_velocity
+		squared_distance += next_delta * next_delta
 
-		if next_velocity > SLEEP_VELOCITY then
+		if math.abs(next_velocity) > SLEEP_VELOCITY then
 			low_velocity = false
 		end
 	end
 
-	if low_velocity and magnitude(subtract(state.position, state.target)) < SLEEP_DISTANCE then
+	if low_velocity and squared_distance < SLEEP_DISTANCE then
 		for i = 1, state.elements do
 			state.position[i] = state.target[i]
 			state.velocity[i] = 0
@@ -143,16 +129,15 @@ function spring_file.create<T>(
 	damping: number
 ): (() -> read.CastIntoValue<T>, (SpringControls<T>) -> ())
 	-- initialize spring state early so we can reference it in the effect for the output node
-	local output = graph.create_source_node<<T>>(read(input))
+	local initial_value: T = read(input) :: any
+	local output = graph.create_source_node<<T>>(initial_value)
 
-	local call = graph.evaluate_node(output)
-
-	local starting_value_string, starting_value = pack_type(call)
+	local starting_value_string, starting_value = pack_type(initial_value)
 
 	local spring_state: SpringState = {
 		position = starting_value,
 		velocity = table.create(#starting_value, 0),
-		target = starting_value,
+		target = table.clone(starting_value),
 
 		elements = #starting_value,
 		datatype = starting_value_string,
@@ -160,7 +145,7 @@ function spring_file.create<T>(
 		speed = speed,
 		damping = damping,
 
-		unpacked_value = call,
+		unpacked_value = initial_value,
 	}
 
 	local function on_update()
@@ -177,7 +162,7 @@ function spring_file.create<T>(
 	end
 
 	-- set up the dependency
-	local input_node = graph.create_reactive_node(graph.assert_stable_parent(), on_update, "deferred", read(input))
+	local input_node = graph.create_reactive_node(graph.assert_stable_parent(), on_update, "deferred", nil)
 
 	graph.evaluate_node(input_node)
 
@@ -185,7 +170,7 @@ function spring_file.create<T>(
 		graph.push_dependency(output)
 		return output.cached_value
 	end, function(controls: SpringControls<T>)
-		on_update()
+		active_springs[spring_state] = output :: any
 
 		if controls.position then
 			local datatype, array = pack_type(controls.position)

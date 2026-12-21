@@ -1,4 +1,5 @@
 local TEST, CASE, CHECK = require("@vendor/testkit").test()
+local coefficients = require("@src/anim/spring/coefficients")
 local fluid = require("@src/")
 local hooks = require("@tests/hooks")
 
@@ -82,6 +83,43 @@ TEST(
 				CHECK(spring() == target)
 			end
 		end
+	end)
+)
+
+TEST("spring coefficients", function()
+	CASE("coefficients are continuous around critical damping")
+	for _, speed in { 1, 10, 25 } do
+		local critical = { coefficients(0.1, 1, speed) }
+		local over = { coefficients(0.1, 1.0001, speed) }
+		local under = { coefficients(0.1, 0.9999, speed) }
+
+		for i = 1, 4 do
+			local tolerance = 1e-3 * math.max(1, math.abs(critical[i]))
+			CHECK(math.abs(critical[i] - over[i]) < tolerance)
+			CHECK(math.abs(critical[i] - under[i]) < tolerance)
+		end
+	end
+end)
+
+TEST(
+	"spring sleeping",
+	wrap_root(function()
+		CASE("does not sleep while moving quickly through the target")
+		local spring, controls = fluid.spring(0, 10, 1)
+		local dt = 1 / 60
+
+		-- start just above the target so the next step lands on it with a large negative velocity
+		local pos_pos, pos_vel = coefficients(dt, 1, 10)
+		controls({
+			position = pos_vel / pos_pos,
+			velocity = -1,
+		})
+
+		step_scheduler(dt)
+		step_scheduler(dt)
+		CHECK(spring() < -0.005)
+		step_scheduler(10)
+		CHECK(spring() == 0)
 	end)
 )
 

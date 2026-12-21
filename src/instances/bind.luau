@@ -33,14 +33,6 @@ local function reactive_child_effect(
 	local current_child_set = sets.current
 	local source_result = func()
 
-	if not source_result then
-		for old_inst in current_child_set do
-			old_inst.Parent = nil
-		end
-
-		return sets
-	end
-
 	local function process_child(child: Result)
 		if typeof(child) == "Instance" then
 			new_child_set[child] = true
@@ -77,7 +69,9 @@ local function reactive_child_effect(
 		return
 	end
 
-	process_child(source_result)
+	if source_result then
+		process_child(source_result)
+	end
 
 	for child in current_child_set do
 		child.Parent = nil
@@ -106,19 +100,20 @@ local function bind(inst: Instance, props: { [unknown & number]: unknown })
 		local key_type, value_type = type(key), typeof(value)
 
 		if key_type == "string" then
+			if value_type ~= "function" then
+				set_property(inst, key, value)
+				continue
+			end
+
 			local property_value = get_property(inst, key)
-			if typeof(property_value) ~= "RBXScriptSignal" then
-				if value_type == "function" then
-					bind_property(inst, key, value)
-				else
-					set_property(inst, key, value)
-				end
-			elseif value_type == "function" then
+			if typeof(property_value) == "RBXScriptSignal" then
 				local connection = property_value:Connect(value)
 
 				graph.push_cleanup(graph.assert_scope(), function()
 					connection:Disconnect()
 				end)
+			else
+				bind_property(inst, key, value)
 			end
 		else
 			if value_type == "Instance" then

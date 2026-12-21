@@ -1,36 +1,31 @@
 local graph = require("./graph")
 local types = require("./types")
 
-local refs: { [graph.Node<any>]: true? } = {}
-
 local function root<T...>(fn: (destroy: types.Cleanup) -> T...): (types.Cleanup, T...)
-	local node = graph.create_stable_node(graph.get_scope())
-
-	-- prevent gc of root node
-	refs[node] = true
+	local node = graph.create_stable_node(graph.get_scope() or false)
+	local destroyed = false
 
 	local function destroy()
-		assert(refs[node], "root already destroyed")
-
-		refs[node] = nil
+		assert(not destroyed, "root already destroyed")
+		destroyed = true
 
 		graph.destroy(node)
 	end
 
-	local results = {}
+	local results = { n = 0 }
 
-	local success, result = graph.run_as(node, function(destroy)
-		results = { fn(destroy) }
+	local success, result = graph.run_as(node, function()
+		results = table.pack(fn(destroy)) :: any
 		return nil
-	end, destroy)
+	end)
 
 	if not success then
-		destroy()
-		error(result.trace)
+		destroyed = true
+		graph.destroy(node)
+		error(result.trace, 0)
 	end
 
-	-- luau type issue w generic type packs
-	return destroy, unpack(results) :: any
+	return destroy, (table.unpack :: any)(results, 1, results.n)
 end
 
 return root

@@ -1,4 +1,5 @@
 local graph = require("./graph")
+local scheduler = require("../scheduler")
 local get_scope = graph.get_scope
 local push_cleanup = graph.push_cleanup
 
@@ -8,7 +9,7 @@ local function helper(obj: any)
 			obj:Disconnect()
 		end
 		elseif type(obj) == "thread" then function()
-			task.cancel(obj)
+			scheduler.cancel(obj)
 		end
 		elseif typeof(obj) == "Instance" then function()
 			obj:Destroy()
@@ -31,10 +32,7 @@ end
 local function cleanup(value: unknown)
 	local scope = get_scope()
 
-	if not scope then
-		error("cannot cleanup outside a stable or reactive scope")
-	end
-	assert(scope)
+	assert(scope, "cannot cleanup outside a stable or reactive scope")
 
 	if type(value) == "function" then
 		push_cleanup(scope, value :: () -> ())

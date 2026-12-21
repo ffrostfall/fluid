@@ -38,7 +38,6 @@ local function values<V, KI, KO>(
 		output_active[value] = nil
 		output_delays[value] = nil
 		destruction_threads[value] = nil
-		graph.invalidate(reactive_node)
 	end
 
 	local function destroy_delayed(value: V)
@@ -57,7 +56,7 @@ local function values<V, KI, KO>(
 
 		-- remove unused values
 		for value in input_nodes do
-			if reversed[value] or destruction_threads[value] then
+			if reversed[value] ~= nil or destruction_threads[value] then
 				continue
 			end
 
@@ -94,7 +93,7 @@ local function values<V, KI, KO>(
 					return key_node.cached_value
 				end
 
-				local function read_active(): KI
+				local function read_active(): boolean
 					graph.push_dependency(active_node)
 					return active_node.cached_value
 				end
