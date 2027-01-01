@@ -26,6 +26,14 @@ mount(function()
 			1
 		),
 
+		AnchorPoint = fluid.spring(
+			fluid.interval(function()
+				return Vector2.new(math.random(), math.random())
+			end, 2),
+			1,
+			1
+		),
+
 		fluid.show(function()
 			return is_even_second()
 		end, function()
