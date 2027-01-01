@@ -7,8 +7,8 @@ local types = require("../../reactive/types")
 local SLEEP_VELOCITY = 1e-3
 local SLEEP_DISTANCE = 1e-5
 
-type AnimatableDataTypeEnum = "color" | "vector" | "udim" | "udim2" | "number"
-type AnimatableDataType = Color3 | vector | UDim | UDim2 | number
+type AnimatableDataTypeEnum = "color" | "vector" | "vector2" | "udim" | "udim2" | "number"
+type AnimatableDataType = Color3 | vector | Vector2 | UDim | UDim2 | number
 
 -- In order to support springing multiple data types, we need to abstract values into an array.
 -- It sucks, but it is necessary to support things like UDim2 and Color3.
@@ -52,6 +52,8 @@ local function pack_type(value: AnimatableDataType): (AnimatableDataTypeEnum, { 
 		return "udim", { value.Scale, value.Offset }
 	elseif type(value) == "vector" then
 		return "vector", { value.x, value.y, value.z }
+	elseif typeof(value) == "Vector2" then
+		return "vector2", { value.X, value.Y }
 	elseif type(value) == "number" then
 		return "number", { value }
 	end
@@ -68,6 +70,8 @@ local function unpack_type(type_string: AnimatableDataTypeEnum, array: { number 
 		return Color3.new(intermediate_vector.x, intermediate_vector.y, intermediate_vector.z)
 	elseif type_string == "vector" then
 		return vector.create(array[1], array[2], array[3])
+	elseif type_string == "vector2" then
+		return Vector2.new(array[1], array[2])
 	elseif type_string == "udim" then
 		return UDim.new(array[1], array[2])
 	elseif type_string == "udim2" then
